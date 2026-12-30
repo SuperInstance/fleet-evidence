@@ -1,20 +1,22 @@
-//! Append-only, hash-chained decision tape (JSONL).
+//! Append-only, hash-chained decision tape (JSONL) — **fleet canonical format**.
 //!
-//! One line per decision record, every line chained to the last by SHA-256,
-//! in the spirit of the fleet witness tapes
-//! (`~/fleet-handoff/data/unoq-witness/tape/tape.jsonl`): tampering with or
-//! dropping any earlier line breaks every later `prev_hash`.
+//! The record shape, ordering, and digest are byte-compatible with the
+//! fleet's Python witness kit (`tape.py` / `verify_tape.py`, see
+//! `~/fleet-handoff/data/unoq-witness/`): one machine records with either
+//! tool, the other verifies, and the chain re-walks identically.
 //!
-//! Line shape (field order is fixed — the digest is computed over the
-//! canonical chain input, not the rendered text):
+//! Each line is a compact JSON object with sorted keys:
 //!
 //! ```json
-//! {"seq":1,"ts":1798400000,"measurement":{"kind":"evalue","e_value":25.0},"prev_hash":"genesis","sha256":"…"}
+//! {"measurement":{"kind":"evalue","note":"","subject":"demo","value":"25.0"},"prev_hash":"000…0","seq":0,"sha256":"…","ts":1798400000}
 //! ```
 //!
-//! `sha256` is `sha256_hex("{seq}\n{ts}\n{measurement}\n{prev_hash}")` where
-//! `measurement` is the compact JSON payload string; the next line's
-//! `prev_hash` is that digest. Zero dependencies (see [`crate::sha256`]).
+//! The chain (identical to `tape.py`): `sha256` is SHA-256 over the
+//! canonical JSON of `{seq, ts, measurement, prev_hash}` — sorted keys,
+//! no whitespace, Python-style escaping — and `prev_hash` of record i is
+//! the `sha256` of record i-1 (genesis = 64 '0' chars). `seq` is 0-based.
+//! Any edit to a past record breaks every later link: tamper-evident.
+//! Zero dependencies (see [`crate::sha256`]).
 
 use crate::sha256::sha256_hex;
 use std::fmt;
@@ -23,8 +25,368 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The `prev_hash` value used by the first entry of a tape.
-pub const GENESIS_HASH: &str = "genesis";
+/// The `prev_hash` value used by the first entry of a tape (64 zeros, the
+/// same genesis as the fleet `tape.py` — a 0.1.0 tape does not verify).
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+// ---------------------------------------------------------------------------
+// Minimal JSON value tree with Python-compatible canonical rendering.
+// ---------------------------------------------------------------------------
+
+/// A parsed JSON value. Numbers keep their JSON source token when they are
+/// integers (Python round-trips ints exactly); floats are re-rendered the
+/// way `json.dumps` does (shortest round-trip, always with a decimal
+/// point). Exponent-form extremes (|value| >= 1e16 or denormal-scale) may
+/// render differently from Python `repr` — real tape fields never reach
+/// those ranges.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Json {
+    Null,
+    Bool(bool),
+    Int(String),
+    Float(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+    /// Already-canonical JSON text to embed verbatim (seal/to_line only).
+    Raw(String),
+}
+
+impl Json {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Int(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => {
+                let mut found = None;
+                for (k, v) in pairs {
+                    if k == key {
+                        found = Some(v);
+                    }
+                }
+                found
+            }
+            _ => None,
+        }
+    }
+
+    /// `json.dumps(value, sort_keys=True, separators=(",", ":"))` with the
+    /// default `ensure_ascii=True` escaping.
+    pub(crate) fn to_canonical(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, o: &mut String) {
+        match self {
+            Json::Null => o.push_str("null"),
+            Json::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
+            Json::Int(s) => o.push_str(if s == "-0" { "0" } else { s }),
+            Json::Float(f) => {
+                if f.is_nan() {
+                    o.push_str("NaN");
+                } else if f.is_infinite() {
+                    o.push_str(if *f > 0.0 { "Infinity" } else { "-Infinity" });
+                } else {
+                    let s = format!("{}", f); // Rust Display: shortest round-trip
+                    o.push_str(&s);
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        o.push_str(".0"); // Python repr keeps the decimal point
+                    }
+                }
+            }
+            Json::Str(s) => write_py_string(o, s),
+            Json::Raw(s) => o.push_str(s),
+            Json::Arr(items) => {
+                o.push('[');
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    it.write(o);
+                }
+                o.push(']');
+            }
+            Json::Obj(pairs) => {
+                let mut sorted: Vec<&(String, Json)> = pairs.iter().collect();
+                sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes())); // UTF-8 byte order == code point order
+                o.push('{');
+                let mut first = true;
+                let mut i = 0usize;
+                while i < sorted.len() {
+                    // Duplicate keys: Python dict semantics — later value wins.
+                    while i + 1 < sorted.len() && sorted[i + 1].0 == sorted[i].0 {
+                        i += 1;
+                    }
+                    if !first {
+                        o.push(',');
+                    }
+                    first = false;
+                    write_py_string(o, &sorted[i].0);
+                    o.push(':');
+                    sorted[i].1.write(o);
+                    i += 1;
+                }
+                o.push('}');
+            }
+        }
+    }
+}
+
+/// `json.dumps` string encoding with ensure_ascii=True: ASCII printable
+/// passes through, the six short escapes are kept, other control chars and
+/// everything >= 0x7f become lowercase \uXXXX (non-BMP via surrogate pairs).
+fn write_py_string(o: &mut String, s: &str) {
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\u{8}' => o.push_str("\\b"),
+            '\u{c}' => o.push_str("\\f"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7f => o.push(c),
+            c if (c as u32) < 0x1_0000 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => {
+                let v = c as u32 - 0x1_0000;
+                o.push_str(&format!("\\u{:04x}\\u{:04x}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)));
+            }
+        }
+    }
+    o.push('"');
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+struct P<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> P<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self) -> Option<Json> {
+        self.ws();
+        let c = *self.b.get(self.i)?;
+        match c {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => self.string().map(Json::Str),
+            b't' => self.lit("true").map(|()| Json::Bool(true)),
+            b'f' => self.lit("false").map(|()| Json::Bool(false)),
+            b'n' => self.lit("null").map(|()| Json::Null),
+            b'N' => self.lit("NaN").map(|()| Json::Float(f64::NAN)),
+            b'I' => self.lit("Infinity").map(|()| Json::Float(f64::INFINITY)),
+            _ if c == b'-' || c.is_ascii_digit() => self.number(),
+            _ => None,
+        }
+    }
+    fn lit(&mut self, w: &str) -> Option<()> {
+        if self.b[self.i..].starts_with(w.as_bytes()) {
+            self.i += w.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+    fn number(&mut self) -> Option<Json> {
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        let mut is_float = false;
+        if self.b.get(self.i) == Some(&b'.') {
+            is_float = true;
+            self.i += 1;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e') | Some(b'E')) {
+            is_float = true;
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+') | Some(b'-')) {
+                self.i += 1;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        let tok = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_string();
+        if tok.is_empty() {
+            return None;
+        }
+        if is_float {
+            Some(Json::Float(tok.parse::<f64>().ok()?))
+        } else {
+            Some(Json::Int(tok))
+        }
+    }
+    fn string(&mut self) -> Option<String> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'u' => {
+                            let cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp) {
+                                if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
+                                    self.i += 2;
+                                    let lo = self.hex4()?;
+                                    if (0xDC00..0xE000).contains(&lo) {
+                                        let v = 0x1_0000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                        out.push(char::from_u32(v)?);
+                                        continue;
+                                    }
+                                    out.push('\u{fffd}');
+                                    continue;
+                                }
+                                out.push('\u{fffd}');
+                            } else {
+                                out.push(char::from_u32(cp)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c if c < 0x20 => return None,
+                _ => {
+                    let seq_start = self.i - 1;
+                    let len = if c < 0x80 { 1 } else if c >> 5 == 0b110 { 2 } else if c >> 4 == 0b1110 { 3 } else { 4 };
+                    self.i += len - 1;
+                    out.push_str(std::str::from_utf8(&self.b[seq_start..self.i]).ok()?);
+                }
+            }
+        }
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        if self.i + 4 > self.b.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.b[self.i..self.i + 4]).ok()?;
+        let v = u32::from_str_radix(s, 16).ok()?;
+        self.i += 4;
+        Some(v)
+    }
+    fn array(&mut self) -> Option<Json> {
+        self.i += 1; // '['
+        let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Some(Json::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Some(Json::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+    fn object(&mut self) -> Option<Json> {
+        self.i += 1; // '{'
+        let mut pairs = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Some(Json::Obj(pairs));
+        }
+        loop {
+            self.ws();
+            let k = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            let v = self.value()?;
+            pairs.push((k, v));
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Some(Json::Obj(pairs));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Parse JSON text into the canonical form `verify_tape.py` would hash:
+/// sorted keys, compact separators, Python escaping.
+///
+/// # Errors
+/// [`TapeError::MalformedLine`] when the text is not valid JSON.
+pub fn canonical_json(text: &str) -> Result<String, TapeError> {
+    let mut p = P { b: text.as_bytes(), i: 0 };
+    let v = p.value().ok_or(TapeError::MalformedLine { line: 0 })?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(TapeError::MalformedLine { line: 0 });
+    }
+    Ok(v.to_canonical())
+}
+
+/// SHA-256 hex of the canonical JSON of `text` — the fleet record-hash step.
+///
+/// # Errors
+/// See [`canonical_json`].
+pub fn record_hash(text: &str) -> Result<String, TapeError> {
+    Ok(sha256_hex(canonical_json(text)?.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
+// Tape records
+// ---------------------------------------------------------------------------
 
 /// One tape record before it is chained.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,24 +412,16 @@ impl Measurement {
         }
     }
 
-    /// Compact canonical JSON for this measurement (escaping control
-    /// characters and `"`/`\` the same way JSON requires).
+    /// Canonical JSON for this measurement (keys sorted exactly as the
+    /// fleet `tape.py` renders them: kind, note, subject, value).
     pub fn to_json(&self) -> String {
-        let mut o = String::from("{\"kind\":");
-        o.push_str(&json_str(&self.kind));
-        o.push_str(",\"subject\":");
-        o.push_str(&json_str(&self.subject));
-        o.push_str(",\"value\":");
-        o.push_str(&json_str(&self.value));
-        o.push_str(",\"note\":");
-        o.push_str(&json_str(&self.note));
-        o.push('}');
-        o
-    }
-
-    /// The pre-image that `sha256` digests: `"{seq}\n{ts}\n{json}\n{prev}"`.
-    pub fn chain_input(seq: u64, ts: i64, measurement_json: &str, prev_hash: &str) -> String {
-        format!("{seq}\n{ts}\n{measurement_json}\n{prev_hash}")
+        Json::Obj(vec![
+            ("kind".into(), Json::Str(self.kind.clone())),
+            ("note".into(), Json::Str(self.note.clone())),
+            ("subject".into(), Json::Str(self.subject.clone())),
+            ("value".into(), Json::Str(self.value.clone())),
+        ])
+        .to_canonical()
     }
 }
 
@@ -76,18 +430,18 @@ impl Measurement {
 pub enum TapeError {
     /// The tape path could not be read or written (OS error text included).
     Io(String),
-    /// A line was not valid tape JSONL with the expected fields.
+    /// A line was not valid JSONL / not an object / missing tape fields.
     MalformedLine { /// 1-based line number.
         line: u64, },
-    /// The sequence counter skipped or repeated.
+    /// The sequence counter skipped or repeated (canonical tapes start at seq 0).
     BadSeq { /// 1-based line number.
         line: u64, /// expected sequence.
         expected: u64, /// found sequence.
         found: u64, },
-    /// The `prev_hash` of a line did not match the digest of the line before.
+    /// The `prev_hash` of a line did not chain to the digest of the line before.
     PrevHashMismatch { /// 1-based line number.
         line: u64, },
-    /// A line's `sha256` did not match its recomputed chain input.
+    /// A line's `sha256` did not match the canonical hash of its fields.
     DigestMismatch { /// 1-based line number.
         line: u64, },
 }
@@ -115,16 +469,44 @@ impl std::error::Error for TapeError {}
 /// The record just appended to a tape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TapeEntry {
-    /// 1-based position in the tape.
+    /// 0-based position in the tape (fleet `tape.py` convention).
     pub seq: u64,
     /// Unix seconds at append time.
     pub ts: i64,
     /// The measurement payload.
     pub measurement: Measurement,
-    /// Digest of the previous line (`GENESIS_HASH` for the first).
+    /// Digest of the previous line ([`GENESIS_HASH`] for the first).
     pub prev_hash: String,
-    /// `sha256_hex` of the chain input for this entry.
+    /// SHA-256 hex over the canonical JSON of `{seq, ts, measurement, prev_hash}`.
     pub sha256: String,
+}
+
+impl TapeEntry {
+    /// Render the JSONL line for this entry — canonical form: compact, keys
+    /// sorted exactly as `json.dumps(..., sort_keys=True)` emits them
+    /// (measurement, prev_hash, seq, sha256, ts).
+    pub fn to_line(&self) -> String {
+        Json::Obj(vec![
+            ("seq".into(), Json::Int(self.seq.to_string())),
+            ("ts".into(), Json::Int(self.ts.to_string())),
+            ("measurement".into(), Json::Raw(self.measurement.to_json())),
+            ("prev_hash".into(), Json::Str(self.prev_hash.clone())),
+            ("sha256".into(), Json::Str(self.sha256.clone())),
+        ])
+        .to_canonical()
+    }
+}
+
+fn seal(seq: u64, ts: i64, measurement: Measurement, prev_hash: &str) -> TapeEntry {
+    let fields = Json::Obj(vec![
+        ("seq".into(), Json::Int(seq.to_string())),
+        ("ts".into(), Json::Int(ts.to_string())),
+        ("measurement".into(), Json::Raw(measurement.to_json())),
+        ("prev_hash".into(), Json::Str(prev_hash.to_string())),
+    ])
+    .to_canonical();
+    let sha256 = sha256_hex(fields.as_bytes());
+    TapeEntry { seq, ts, measurement, prev_hash: prev_hash.to_string(), sha256 }
 }
 
 /// An append-only witnessed tape backed by one JSONL file.
@@ -143,24 +525,20 @@ pub struct TapeEntry {
 /// ```
 pub struct Tape {
     path: PathBuf,
-    last_seq: u64,
+    next: u64,
     last_hash: String,
 }
 
 impl Tape {
-    /// Open an existing tape (or create it) and rewind to its tail.
+    /// Open an existing tape (or create it) and rewind to its tail. A tape
+    /// produced by the fleet `tape.py` opens and extends seamlessly.
     ///
     /// # Errors
     /// [`TapeError::Io`] if the file cannot be read; the other variants if an
-    /// existing line is tampered or malformed — a damaged tape refuses to
-    /// extend.
+    /// existing line is malformed — a damaged tape refuses to extend.
     pub fn open(path: impl AsRef<Path>) -> Result<Tape, TapeError> {
         let path = path.as_ref().to_path_buf();
-        let mut tape = Tape {
-            path,
-            last_seq: 0,
-            last_hash: GENESIS_HASH.to_string(),
-        };
+        let mut tape = Tape { path, next: 0, last_hash: GENESIS_HASH.to_string() };
         tape.rewind()?;
         Ok(tape)
     }
@@ -188,9 +566,9 @@ impl Tape {
         &self.path
     }
 
-    /// Sequence number the next [`Tape::record`] will use.
+    /// Sequence number the next [`Tape::record`] will use (0-based).
     pub fn next_seq(&self) -> u64 {
-        self.last_seq + 1
+        self.next
     }
 
     /// `prev_hash` the next record will chain from.
@@ -203,7 +581,7 @@ impl Tape {
     /// # Errors
     /// [`TapeError::Io`] if the append fails.
     pub fn record(&mut self, measurement: &Measurement) -> Result<TapeEntry, TapeError> {
-        let seq = self.last_seq + 1;
+        let seq = self.next;
         let ts = unix_now();
         let entry = seal(seq, ts, measurement.clone(), &self.last_hash);
         let mut file = OpenOptions::new()
@@ -213,12 +591,14 @@ impl Tape {
             .map_err(|e| TapeError::Io(e.to_string()))?;
         writeln!(file, "{}", entry.to_line()).map_err(|e| TapeError::Io(e.to_string()))?;
         file.flush().map_err(|e| TapeError::Io(e.to_string()))?;
-        self.last_seq = seq;
+        self.next = seq + 1;
         self.last_hash = entry.sha256.clone();
         Ok(entry)
     }
 
-    /// Recompute the chain over the whole file and return the record count.
+    /// Re-walk the chain over the whole file (same rules as `verify_tape.py`:
+    /// 0-based seq, 64-zero genesis, digest over the canonical
+    /// `{seq, ts, measurement, prev_hash}`) and return the record count.
     ///
     /// # Errors
     /// The first [`TapeError`] describing the first broken line.
@@ -228,6 +608,11 @@ impl Tape {
             .map_err(|e| TapeError::Io(e.to_string()))?
             .read_to_string(&mut text)
             .map_err(|e| TapeError::Io(e.to_string()))?;
+        Self::verify_text(&text)
+    }
+
+    /// Same re-walk as [`Tape::verify`] over in-memory JSONL text.
+    pub(crate) fn verify_text(text: &str) -> Result<u64, TapeError> {
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut count = 0u64;
         for (i, line) in text.lines().enumerate() {
@@ -235,18 +620,37 @@ impl Tape {
                 continue;
             }
             let line_no = (i + 1) as u64;
-            let entry = parse_line(line).ok_or(TapeError::MalformedLine { line: line_no })?;
-            if entry.seq != count + 1 {
-                return Err(TapeError::BadSeq { line: line_no, expected: count + 1, found: entry.seq });
+            let rec = parse_object(line).ok_or(TapeError::MalformedLine { line: line_no })?;
+            for k in ["seq", "ts", "measurement", "prev_hash", "sha256"] {
+                if rec.get(k).is_none() {
+                    return Err(TapeError::MalformedLine { line: line_no });
+                }
             }
-            if entry.prev_hash != prev_hash {
+            let seq = rec.get("seq").and_then(Json::as_u64).ok_or(TapeError::MalformedLine { line: line_no })?;
+            if !matches!(rec.get("ts"), Some(Json::Int(_)) | Some(Json::Float(_))) {
+                return Err(TapeError::MalformedLine { line: line_no });
+            }
+            let prev = rec.get("prev_hash").and_then(Json::as_str).ok_or(TapeError::MalformedLine { line: line_no })?;
+            let sha = rec.get("sha256").and_then(Json::as_str).ok_or(TapeError::MalformedLine { line: line_no })?;
+            if seq != count {
+                return Err(TapeError::BadSeq { line: line_no, expected: count, found: seq });
+            }
+            if prev != prev_hash {
                 return Err(TapeError::PrevHashMismatch { line: line_no });
             }
-            let want = seal(entry.seq, entry.ts, entry.measurement.clone(), &entry.prev_hash);
-            if want.sha256 != entry.sha256 {
+            // verify_tape.py re-serializes from the parsed values, so rebuild
+            // the hash pre-image from the DOM, not the raw line text.
+            let fields = Json::Obj(vec![
+                ("seq".into(), rec.get("seq").cloned().expect("checked")),
+                ("ts".into(), rec.get("ts").cloned().expect("checked")),
+                ("measurement".into(), rec.get("measurement").cloned().expect("checked")),
+                ("prev_hash".into(), rec.get("prev_hash").cloned().expect("checked")),
+            ])
+            .to_canonical();
+            if sha256_hex(fields.as_bytes()) != sha {
                 return Err(TapeError::DigestMismatch { line: line_no });
             }
-            prev_hash = entry.sha256;
+            prev_hash = sha.to_string();
             count += 1;
         }
         Ok(count)
@@ -262,64 +666,55 @@ impl Tape {
                 .read_to_string(&mut text)
                 .map_err(|e| TapeError::Io(e.to_string()))?;
         }
-        let mut last: Option<TapeEntry> = None;
+        let mut last: Option<Json> = None;
         for (i, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry = parse_line(line)
-                .ok_or_else(|| TapeError::MalformedLine { line: (i + 1) as u64 })?;
-            last = Some(entry);
+            let rec = parse_object(line).ok_or(TapeError::MalformedLine { line: (i + 1) as u64 })?;
+            last = Some(rec);
         }
-        if let Some(e) = last {
-            self.last_seq = e.seq;
-            self.last_hash = e.sha256;
+        if let Some(rec) = last {
+            self.next = rec.get("seq").and_then(Json::as_u64).map(|s| s + 1).unwrap_or(0);
+            self.last_hash = rec
+                .get("sha256")
+                .and_then(Json::as_str)
+                .unwrap_or(GENESIS_HASH)
+                .to_string();
         }
         Ok(())
     }
 }
 
-impl TapeEntry {
-    /// Render the JSONL line for this entry (fixed field order).
-    pub fn to_line(&self) -> String {
-        format!(
-            "{{\"seq\":{},\"ts\":{},\"measurement\":{},\"prev_hash\":{},\"sha256\":{}}}",
-            self.seq,
-            self.ts,
-            self.measurement.to_json(),
-            json_str(&self.prev_hash),
-            json_str(&self.sha256),
-        )
-    }
-}
-
-fn seal(seq: u64, ts: i64, measurement: Measurement, prev_hash: &str) -> TapeEntry {
-    let input = Measurement::chain_input(seq, ts, &measurement.to_json(), prev_hash);
-    let digest = sha256_hex(input.as_bytes());
-    TapeEntry { seq, ts, measurement, prev_hash: prev_hash.to_string(), sha256: digest }
-}
-
-/// Minimal flat-JSONL parser for the fixed tape line shape.
-fn parse_line(line: &str) -> Option<TapeEntry> {
-    let seq = parse_num_field(line, "seq")?;
-    let ts = parse_num_field(line, "ts")? as i64;
-    let prev_hash = parse_str_field(line, "prev_hash")?;
-    let sha256 = parse_str_field(line, "sha256")?;
-    let mj = extract_object(line, "measurement")?;
-    let measurement = parse_measurement(&mj)?;
-    Some(TapeEntry { seq, ts, measurement, prev_hash, sha256 })
-}
-
-fn parse_measurement(mut s: &str) -> Option<Measurement> {
-    s = s.trim();
-    if !s.starts_with('{') || !s.ends_with('}') {
+fn parse_object(line: &str) -> Option<Json> {
+    let mut p = P { b: line.as_bytes(), i: 0 };
+    let v = p.value()?;
+    p.ws();
+    if p.i != p.b.len() || !matches!(v, Json::Obj(_)) {
         return None;
     }
-    let kind = parse_str_field(s, "kind")?;
-    let subject = parse_str_field(s, "subject")?;
-    let value = parse_str_field(s, "value")?;
-    let note = parse_str_field(s, "note")?;
-    Some(Measurement { kind, subject, value, note })
+    Some(v)
+}
+
+/// Encode a Rust string as a JSON string literal (the escaping half of a
+/// minimal writer; used by the schema module for v1 reports — the tape
+/// module itself uses the Python-compatible canonical writer).
+pub(crate) fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 /// Extract the raw JSON object text following `"key":` up to its matching
@@ -358,71 +753,6 @@ pub(crate) fn extract_object(hay: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_str_field(hay: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = hay.find(&pat)? + pat.len();
-    let bytes = hay.as_bytes();
-    let mut i = start;
-    let mut out = String::new();
-    loop {
-        let b = *bytes.get(i)?;
-        i += 1;
-        match b {
-            b'"' => return Some(out),
-            b'\\' => {
-                let e = *bytes.get(i)?;
-                i += 1;
-                match e {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    _ => return None,
-                }
-            }
-            _ => out.push(b as char),
-        }
-    }
-}
-
-fn parse_num_field(hay: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\":");
-    let start = hay.find(&pat)? + pat.len();
-    let rest = &hay[start..];
-    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '-'))?;
-    let token = &rest[..end];
-    if token.is_empty() {
-        return None;
-    }
-    if token.starts_with('-') {
-        token[1..].parse::<u64>().ok().map(|v| v.wrapping_neg())
-    } else {
-        token.parse::<u64>().ok()
-    }
-}
-
-/// Encode a Rust string as a JSON string literal (the escaping half of a
-/// minimal writer; used by tape and schema modules).
-pub(crate) fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
 }
 
 fn unix_now() -> i64 {

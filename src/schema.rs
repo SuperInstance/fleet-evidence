@@ -263,12 +263,28 @@ pub fn parse_note(line: &str) -> Option<String> {
 }
 
 fn parse_note_from_measurement(mj: &str) -> Option<String> {
-    // note is the last string field in the compact measurement JSON
     let pat = "\"note\":\"";
     let start = mj.find(pat)? + pat.len();
     let rest = &mj[start..];
-    let end = rest.rfind("\"}")?;
-    let raw = &rest[..end];
+    // The canonical tape sorts measurement keys (kind, note, subject, value),
+    // so `note` is NOT necessarily last — scan to its unescaped closing quote.
+    let mut end = None;
+    let mut escaped = false;
+    for (i, b) in rest.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'"' => {
+                end = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let raw = &rest[..end?];
     // unescape
     let mut out = String::new();
     let mut chars = raw.chars();

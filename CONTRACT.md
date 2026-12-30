@@ -145,8 +145,12 @@ pub enum schema::Report
 fn schema::Report::to_json(&self) -> String
 fn schema::Report::record(&self, tape: &mut Tape) -> Result<TapeEntry, TapeError>
 
-// tape — append-only hash-chained JSONL witness
-pub const tape::GENESIS_HASH: &str = "genesis"
+// tape — append-only hash-chained JSONL witness, fleet tape.py-compatible
+// (0-based seq; line = compact sorted-key JSON over {measurement, prev_hash,
+//  seq, sha256, ts}; sha256 over canonical {seq, ts, measurement, prev_hash})
+pub const tape::GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub fn tape::canonical_json(text: &str) -> Result<String, TapeError>
+pub fn tape::record_hash(text: &str) -> Result<String, TapeError>
 pub struct tape::Measurement
 pub struct tape::Tape
 fn tape::Tape::open(path: impl AsRef<Path>) -> Result<Tape, TapeError>

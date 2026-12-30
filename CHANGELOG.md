@@ -2,6 +2,33 @@
 
 All notable changes to `fleet-evidence` are documented here.
 
+## 0.1.1 — 2026-12-30
+
+### Fixed (HIGH): witness tape is now byte-compatible with the fleet Python kit
+
+- The **0.1.0 tape format was fleet-incompatible** in both directions
+  (board-lane-2026-12-30 IMPROVEMENTS #1): `verify_tape.py` rejected 0.1.0
+  tapes (1-based `seq`, `"genesis"` string, non-canonical field order, and a
+  newline-joined hash pre-image instead of canonical JSON), and
+  `fleet-evidence verify` rejected `tape.py` tapes
+  ("tape line 1: malformed JSONL"). Fixed in 0.1.1 and **verified against the
+  real `verify_tape.py`** in `tests/tape_interop.rs` — both directions plus
+  the live xhw/board witness fixtures.
+- The tape module now adopts the `tape.py` convention exactly: 0-based
+  `seq`; genesis `prev_hash` = 64 `0` chars; `sha256` over the canonical
+  JSON of `{seq, ts, measurement, prev_hash}` (sorted keys, `(",", ":")`
+  separators, Python `ensure_ascii` escaping); lines rendered as the same
+  canonical JSON including `sha256` (field order `measurement, prev_hash,
+  seq, sha256, ts`). Rationale in `docs/CLAIM-AUDIT.md` follow-up; the
+  "compatible in spirit" claim of 0.1.0 is corrected here.
+- **BREAKING (format only):** tapes written by 0.1.0 do not verify with
+  0.1.1 and vice versa — they were never fleet-verifiable, so no cross-tool
+  consumer existed; re-record any 0.1.0 decision tape with 0.1.1. API
+  additions: `tape::canonical_json`, `tape::record_hash`; `Json` value tree
+  stays crate-internal. Still zero dependencies.
+- `schema::parse_note_from_measurement` no longer assumes `note` is the last
+  field of the measurement object (canonical key order puts it second).
+
 ## 0.1.0 — 2026-12-30
 
 First release under the fleet name. Lineage: renamed/adopted from
@@ -23,7 +50,8 @@ pypi.org/project/e-process is 404 as of this release).
   zero-dep e-value and decision reports, `weight-diff/v1` style.
 - Witness hook (`tape` module): append-only hash-chained JSONL decision tape
   (`{seq, ts, measurement, prev_hash, sha256}`), unoq-witness-compatible in
-  spirit; `Tape::verify` pinpoints the first broken line.
+  spirit (NOTE: this claim was wrong — see 0.1.1); `Tape::verify` pinpoints
+  the first broken line.
 - `sha256` module: incremental zero-dep SHA-256 copied from the fleet's
   `gguf-mmap` crate (MIT) with attribution.
 - CLI: `fleet-evidence demo|test|monitor|verify`.

@@ -35,16 +35,21 @@ conditions under which each one is valid. It has no dependencies.
 
 ```toml
 [dependencies]
-fleet-evidence = "0.1.0"
+fleet-evidence = "0.1.1"
 ```
 
 **Fleet conventions.** This crate is the fleet evidence lane
 (`~/fleet-handoff/reports/next-phase-roadmap.md` #2): the `e-process`
 statistics engine adopted nearly as-is (see `PROVENANCE.md`), plus
 `fleet-evidence/v1` stable JSON reports (`schema` module, `weight-diff/v1`
-style) and an append-only hash-chained decision tape (`tape` module,
-`{seq, ts, measurement, prev_hash, sha256}` in the spirit of the unoq
-witness tape). Still zero dependencies. CLI:
+style) and an append-only hash-chained decision tape (`tape` module) that
+is **byte-compatible with the fleet `tape.py`/`verify_tape.py` kit**: lines
+are compact sorted-key JSON `{"measurement":…, "prev_hash":…, "seq":…, "sha256":…, "ts":…}`
+with 0-based `seq`, a 64-zero genesis hash, and `sha256` over the canonical
+JSON of `{seq, ts, measurement, prev_hash}`. A tape written on a board with
+Python verifies with this crate and vice versa (see `tests/tape_interop.rs`).
+0.1.0 used an incompatible in-house variant — upgrade note in `CHANGELOG.md`.
+Still zero dependencies. CLI:
 `fleet-evidence demo|test|monitor|verify --tape PATH`.
 
 ---
