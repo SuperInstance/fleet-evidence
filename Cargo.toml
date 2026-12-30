@@ -1,0 +1,20 @@
+[package]
+name = "fleet-evidence"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Anytime-valid inference with a witnessed decision tape: e-values, betting e-processes, confidence sequences, and fleet-evidence/v1 JSON reports. Zero deps. Lineage: SuperInstance/e-process."
+license = "MIT"
+authors = ["Casey DiGennaro <https://github.com/SuperInstance>"]
+repository = "https://github.com/SuperInstance/fleet-evidence"
+homepage = "https://github.com/SuperInstance/fleet-evidence"
+documentation = "https://docs.rs/fleet-evidence"
+readme = "README.md"
+keywords = ["e-value", "sequential-testing", "statistics", "martingale", "anytime-valid"]
+categories = ["mathematics", "science", "algorithms"]
+exclude = [".github/"]
+
+[dependencies]
+
+[profile.test]
+opt-level = 2
