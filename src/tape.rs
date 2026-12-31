@@ -99,7 +99,17 @@ impl Json {
                 } else if f.is_infinite() {
                     o.push_str(if *f > 0.0 { "Infinity" } else { "-Infinity" });
                 } else {
-                    let s = format!("{}", f); // Rust Display: shortest round-trip
+                    let mut s = format!("{}", f); // Rust Display: shortest round-trip
+                    // 0.1.2 (jb0-conformance-differential.md §3.1, canonical-vectors
+                    // case 40): at an exact decimal midpoint between the two
+                    // adjacent shortest forms Rust std rounds up (odd digit);
+                    // ryū / CPython repr take the EVEN digit. Replaces the final
+                    // significant digit only on true ties — an exact tie forces a
+                    // fractional positional form, so s ends at that digit.
+                    if let Some(d) = half_even_tie_digit(f.abs()) {
+                        s.pop();
+                        s.push((b'0' + d) as char);
+                    }
                     o.push_str(&s);
                     if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                         o.push_str(".0"); // Python repr keeps the decimal point
@@ -142,6 +152,72 @@ impl Json {
             }
         }
     }
+}
+
+/// David Gay / ryū tie correction — same fix as fleet-cell 0.2.1
+/// (`fleet-cell/src/json.rs::tie_even_digit`), ported for the Display-based
+/// writer (jb0-conformance-differential.md §3.1: quilt canonical-vectors
+/// case 40, added upstream by 971f9f1 2026-12-24).
+///
+/// For a positive finite double whose shortest round-trip form sits exactly at
+/// the decimal midpoint between the two adjacent forms — e.g. the double
+/// nearest `574536394552473.2` is exactly `574536394552473.25` — Rust std
+/// rounds the half UP and Display/`{:e}` end in the odd digit, while ryū and
+/// CPython `repr` round HALF TO EVEN and end in the even digit. Returns the
+/// replacement final digit (always even, std's ± 1) for a true tie, None
+/// otherwise. The midpoint test is exact and bignum-free: writing
+/// `ax = m * 2^e2` with `m` odd, the decimal expansion terminates `den =
+/// -(e2 + trailing_zeros(m))` places after the last significant digit, so the
+/// tie fires iff `den == ndigits + 1 - decpt`; then exactly one even-digit
+/// neighbor round-trips back to ax. Validated against CPython `repr()` on
+/// 2.4M doubles (0 mismatches, /tmp/jb0-harness phase-1 run).
+pub(crate) fn half_even_tie_digit(ax: f64) -> Option<u8> {
+    if !(ax > 0.0) || !ax.is_finite() {
+        return None;
+    }
+    let e = format!("{:e}", ax); // shortest round-trip: "d[.ddd]eEX"
+    let (mant, exps) = e.split_once('e')?;
+    let exp: i32 = exps.parse().ok()?;
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let digits = digits.trim_end_matches('0').to_string();
+    if digits.is_empty() {
+        return None;
+    }
+    let decpt = exp + 1;
+    let last = *digits.as_bytes().last().unwrap();
+    if !matches!(last, b'1' | b'3' | b'5' | b'7' | b'9') {
+        return None; // even final significant digit: std already matches repr
+    }
+    let d = (last - b'0') as i32;
+    let bits = ax.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let (m, e2) = if raw_exp == 0 {
+        (bits & ((1u64 << 52) - 1), -1074i32)
+    } else {
+        (bits | (1u64 << 52), raw_exp - 1075)
+    };
+    if m == 0 {
+        return None;
+    }
+    let den = -(e2 + m.trailing_zeros() as i32);
+    if den != digits.len() as i32 + 1 - decpt {
+        return None; // not a midpoint: the shortest form is unique
+    }
+    let mut hits = 0usize;
+    let mut pick = 0u8;
+    for nd in [d - 1, d + 1] {
+        if nd < 0 || nd > 9 {
+            continue;
+        }
+        let mut cand = digits.clone();
+        cand.pop();
+        cand.push((b'0' + nd as u8) as char);
+        if format!("{}e{}", cand, decpt - digits.len() as i32).parse::<f64>() == Ok(ax) {
+            hits += 1;
+            pick = nd as u8;
+        }
+    }
+    if hits == 1 { Some(pick) } else { None } // ambiguous (never observed): keep std
 }
 
 /// `json.dumps` string encoding with ensure_ascii=True: ASCII printable

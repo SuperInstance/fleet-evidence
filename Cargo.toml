@@ -1,6 +1,6 @@
 [package]
 name = "fleet-evidence"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.70"
 description = "Anytime-valid inference with a witnessed decision tape: e-values, betting e-processes, confidence sequences, and fleet-evidence/v1 JSON reports. Zero deps. Lineage: SuperInstance/e-process."

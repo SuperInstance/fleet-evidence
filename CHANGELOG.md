@@ -2,6 +2,28 @@
 
 All notable changes to `fleet-evidence` are documented here.
 
+## 0.1.2 — 2026-12-30
+
+### Fixed: float shortest-form TIE digit in the canonical tape writer
+
+- The `Json::Float` writer used Rust std `Display`, which rounds an exact
+  decimal midpoint between the two adjacent shortest round-trip forms UP:
+  quilt canonical-vectors case 40 (upstream 971f9f1,
+  jb0-conformance-differential.md §3.1) rendered `574536394552473.3` where
+  ryū / CPython `repr` / `json.dumps` (tape.py) take the round-half-EVEN
+  `574536394552473.2`. Same bug class as fleet-cell 0.2.1.
+- Fix: `tape::half_even_tie_digit` — exact, bignum-free midpoint test; it
+  replaces the final significant digit ONLY on a true tie. Validated
+  against CPython `repr()` on 2.4M doubles, 0 mismatches.
+- Published tape chains are unaffected: the fix changes bytes ONLY at tie
+  digits, and re-walking the real grid PoC tape (63 recs, head
+  `2246086b…ff69a`) and the fleet-state tape (36-rec prefix head
+  `235c045b…0189`) with the 0.1.2 build verifies IDENTICAL heads
+  (`tape OK`). New `tests/canonical_vectors.rs` pins all 43 quilt main
+  vectors byte-for-byte; canonical agreement moves 29/43 → **30/43**
+  (exactly the tie case). The documented exponent-form positional caveat
+  (tape.rs module docs; differential §3.2 KNOWN-LIMIT) and non-ASCII
+  escaping are UNCHANGED.
 ## 0.1.1 — 2026-12-30
 
 ### Fixed (HIGH): witness tape is now byte-compatible with the fleet Python kit

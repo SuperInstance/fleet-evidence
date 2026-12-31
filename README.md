@@ -35,7 +35,7 @@ conditions under which each one is valid. It has no dependencies.
 
 ```toml
 [dependencies]
-fleet-evidence = "0.1.1"
+fleet-evidence = "0.1.2"
 ```
 
 **Fleet conventions.** This crate is the fleet evidence lane
